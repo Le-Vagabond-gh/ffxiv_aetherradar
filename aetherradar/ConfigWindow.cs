@@ -92,14 +92,14 @@ namespace aetherradar
             }
 
             var showStaticMapMarkers = this.Configuration.ShowStaticMapMarkers;
-            if (ImGui.Checkbox("Show Static Map Markers", ref showStaticMapMarkers))
+            if (ImGui.Checkbox("Show Map Markers", ref showStaticMapMarkers))
             {
                 this.Configuration.ShowStaticMapMarkers = showStaticMapMarkers;
                 this.Configuration.Save();
             }
             if (ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip("Show all known aether current locations on the map for the current zone");
+                ImGui.SetTooltip("Mark field aether currents on the map.\nCollected ones are hidden unless 'Show Collected Currents' is on.\nReopen the map to refresh after collecting one.");
             }
 
             ImGui.SameLine();

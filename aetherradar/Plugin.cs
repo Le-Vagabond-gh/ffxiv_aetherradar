@@ -13,6 +13,9 @@ using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using LgbFile = Lumina.Data.Files.LgbFile;
+using LayerCommon = Lumina.Data.Parsing.Layer.LayerCommon;
+using LayerEntryType = Lumina.Data.Parsing.Layer.LayerEntryType;
 
 namespace aetherradar
 {
@@ -49,6 +52,14 @@ namespace aetherradar
         private float cachedSizeFactor = 0;
         private int cachedOffsetX = 0;
         private int cachedOffsetY = 0;
+
+        // Field aether current positions read from each zone's layout files,
+        // keyed by territory. Positions never change, so each zone is read once.
+        // Whether a current is collected is checked every time the map is drawn.
+        private readonly Dictionary<uint, List<(Vector3 Position, AetherCurrent Current)>> layoutCurrentsByTerritory = new();
+
+        // Layout files that can hold event objects such as aether currents
+        private static readonly string[] LayoutFileNames = { "planevent.lgb", "planlive.lgb", "planmap.lgb", "planner.lgb" };
 
         // Hook into the game's own CreateMapMarkers to add our markers inside
         // the game's normal flow, avoiding timing issues that cause crashes.
@@ -171,13 +182,6 @@ namespace aetherradar
                         Service.PluginLog.Debug($"Cached map data for zone: {cachedZoneName}, territory: {territoryId}");
                 }
 
-                if (cachedCurrents == null || cachedCurrents.Count == 0)
-                    return;
-
-                // Skip if map data is invalid (size factor 0 would cause division by zero -> NaN/Infinity positions)
-                if (cachedSizeFactor <= 0)
-                    return;
-
                 // The AreaMap addon pre-allocates a limited number of visual nodes for
                 // markers. The marker array holds 132, but the addon may have fewer nodes.
                 // Adding too many markers causes the game to access null nodes and crash
@@ -191,6 +195,39 @@ namespace aetherradar
                 uint iconId = Configuration.MapMarkerIconId;
                 var tooltip = (byte*)tooltipPtr;
                 var added = 0;
+
+                // Preferred: real positions from the game's layout files, so each pin
+                // is tied to a specific aether current and collected ones can be hidden.
+                var layoutCurrents = GetLayoutCurrents(territoryId);
+                if (layoutCurrents.Count > 0)
+                {
+                    foreach (var (position, current) in layoutCurrents)
+                    {
+                        if (added >= remainingSlots)
+                            break;
+
+                        if (!Configuration.ShowCollected && IsCollected(current))
+                            continue;
+
+                        if (float.IsNaN(position.X) || float.IsInfinity(position.X) ||
+                            float.IsNaN(position.Z) || float.IsInfinity(position.Z))
+                            continue;
+
+                        if (agentMap->AddMapMarker(position, iconId, 0, tooltip, 3, 0))
+                            added++;
+                    }
+                    return;
+                }
+
+                // Fallback: the built-in coordinate list. These pins can't be matched
+                // to a specific current, so they show regardless of collection state.
+                if (cachedCurrents == null || cachedCurrents.Count == 0)
+                    return;
+
+                // Skip if map data is invalid (size factor 0 would cause division by zero -> NaN/Infinity positions)
+                if (cachedSizeFactor <= 0)
+                    return;
+
                 foreach (var current in cachedCurrents)
                 {
                     if (added >= remainingSlots)
@@ -211,6 +248,100 @@ namespace aetherradar
             {
                 if (Configuration.DebugLogging)
                     Service.PluginLog.Debug(ex, "Map marker hook failed");
+            }
+        }
+
+        /// <summary>
+        /// Reads the field aether currents placed in a zone from its layout (.lgb) files.
+        /// Each aether current in the field is an event object whose EObj row links to
+        /// an AetherCurrent row, which is what the unlock check needs.
+        /// Quest-reward currents have no field object and are therefore not included.
+        /// </summary>
+        private List<(Vector3 Position, AetherCurrent Current)> GetLayoutCurrents(uint territoryId)
+        {
+            if (layoutCurrentsByTerritory.TryGetValue(territoryId, out var cached))
+                return cached;
+
+            var result = new List<(Vector3 Position, AetherCurrent Current)>();
+            var seen = new HashSet<uint>();
+
+            try
+            {
+                var territorySheet = Service.DataManager.GetExcelSheet<TerritoryType>();
+                var territory = territorySheet?.GetRow(territoryId);
+                if (territory != null)
+                {
+                    // Bg looks like "ffxiv/sea_s1/fld/s1f1/level/s1f1"
+                    var bg = territory.Value.Bg.ExtractText();
+                    var levelIndex = bg.IndexOf("/level/", StringComparison.Ordinal);
+                    if (levelIndex > 0)
+                    {
+                        var levelPath = $"bg/{bg[..levelIndex]}/level/";
+                        foreach (var fileName in LayoutFileNames)
+                        {
+                            LgbFile? lgb;
+                            try
+                            {
+                                lgb = Service.DataManager.GetFile<LgbFile>(levelPath + fileName);
+                            }
+                            catch (Exception ex)
+                            {
+                                // One unreadable file shouldn't stop the others from being read
+                                if (Configuration.DebugLogging)
+                                    Service.PluginLog.Debug(ex, $"Could not read {levelPath}{fileName}");
+                                continue;
+                            }
+                            if (lgb?.Layers == null)
+                                continue;
+
+                            foreach (var layer in lgb.Layers)
+                            {
+                                if (layer.InstanceObjects == null)
+                                    continue;
+
+                                foreach (var instance in layer.InstanceObjects)
+                                {
+                                    if (instance.AssetType != LayerEntryType.EventObject)
+                                        continue;
+                                    if (instance.Object is not LayerCommon.EventInstanceObject eventObject)
+                                        continue;
+                                    if (!aetherCurrentsByEObjId.TryGetValue(eventObject.ParentData.BaseId, out var current))
+                                        continue;
+                                    if (!seen.Add(current.RowId))
+                                        continue;
+
+                                    var t = instance.Transform.Translation;
+                                    result.Add((new Vector3(t.X, t.Y, t.Z), current));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (Configuration.DebugLogging)
+                    Service.PluginLog.Debug($"Found {result.Count} field aether currents in layout files for territory {territoryId}");
+            }
+            catch (Exception ex)
+            {
+                if (Configuration.DebugLogging)
+                    Service.PluginLog.Error(ex, $"Failed to read layout files for territory {territoryId}");
+            }
+
+            layoutCurrentsByTerritory[territoryId] = result;
+            return result;
+        }
+
+        private bool IsCollected(AetherCurrent current)
+        {
+            try
+            {
+                return Service.UnlockState.IsAetherCurrentUnlocked(current);
+            }
+            catch (Exception ex)
+            {
+                if (Configuration.DebugLogging)
+                    Service.PluginLog.Error(ex, $"Error checking unlock state for AetherCurrent {current.RowId}");
+                return false;
             }
         }
 
